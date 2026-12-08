@@ -31,7 +31,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost https://asset.localhost; connect-src 'self' http://localhost:* http://127.0.0.1:* https://*.onrender.com https://api.groq.com https://github.com https://objects.githubusercontent.com; font-src 'self' data:"
     }
   },
   "bundle": {

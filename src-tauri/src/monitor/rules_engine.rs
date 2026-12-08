@@ -54,6 +54,13 @@ impl RulesEngine {
         self.bypass_grace_until = Some(Instant::now() + duration);
     }
 
+    pub fn reset_session_state(&mut self) {
+        self.shield_grace_until = None;
+        self.bypass_grace_until = None;
+        self.was_playing = false;
+        self.pause_started_at = None;
+    }
+
     pub fn update_rules(&mut self, rules: &[crate::db::ProcessRule]) {
         self.custom_whitelist.clear();
         self.custom_blacklist.clear();
@@ -374,6 +381,24 @@ mod tests {
         let res = engine.evaluate(true, &win, &med, true);
 
         assert_eq!(res, EvaluationResult::Allow { reason: "Active development tool whitelisted" });
+        assert!(engine.pause_started_at.is_none());
+    }
+
+    #[test]
+    fn test_reset_session_state_clears_graces_and_pause() {
+        let mut engine = RulesEngine::new();
+        engine.grant_tactical_shield(Duration::from_secs(300));
+        engine.grant_bypass_grace(Duration::from_secs(60));
+        engine.was_playing = true;
+        engine.pause_started_at = Some(Instant::now() - Duration::from_secs(40));
+
+        engine.reset_session_state();
+
+        let win = dummy_window("steam.exe");
+        let med = dummy_media(false, "");
+        let res = engine.evaluate(true, &win, &med, true);
+        assert_eq!(res, EvaluationResult::TriggerBarrier { reason: "Blacklisted distraction application active" });
+        assert!(!engine.was_playing);
         assert!(engine.pause_started_at.is_none());
     }
 }

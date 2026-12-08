@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const GROQ_FAILURE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchResult {
@@ -10,10 +12,14 @@ pub struct MatchResult {
     pub source: String, // "groq_api" | "offline_heuristic" | "cache" | "empty_bypass"
 }
 
+type FailureCache = HashMap<(String, String), (Instant, MatchResult)>;
+
 #[derive(Clone)]
 pub struct ContentMatcher {
     api_key: Arc<Mutex<Option<String>>>,
     cache: Arc<Mutex<HashMap<(String, String), MatchResult>>>,
+    failure_cache: Arc<Mutex<FailureCache>>,
+    auth_blocked: Arc<Mutex<bool>>,
     pending: Arc<Mutex<HashSet<(String, String)>>>,
     client: reqwest::Client,
 }
@@ -23,6 +29,8 @@ impl Default for ContentMatcher {
         Self {
             api_key: Arc::new(Mutex::new(None)),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            failure_cache: Arc::new(Mutex::new(HashMap::new())),
+            auth_blocked: Arc::new(Mutex::new(false)),
             pending: Arc::new(Mutex::new(HashSet::new())),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -38,15 +46,37 @@ impl ContentMatcher {
     }
 
     pub fn set_api_key(&self, key: Option<String>) {
-        let mut lock = self.api_key.lock().unwrap();
+        let mut lock = self.api_key.lock().unwrap_or_else(|e| e.into_inner());
         *lock = key.filter(|k| !k.trim().is_empty());
-        let mut cache = self.cache.lock().unwrap();
-        cache.clear();
-        self.pending.lock().unwrap().clear();
+        *self.auth_blocked.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.failure_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn get_api_key(&self) -> Option<String> {
-        self.api_key.lock().unwrap().clone()
+        self.api_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn is_auth_blocked(&self) -> bool {
+        *self.auth_blocked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_failure(&self, cache_key: (String, String), res: &MatchResult, is_auth_err: bool) {
+        if is_auth_err {
+            *self.auth_blocked.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        }
+        let mut failures = self.failure_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if failures.len() >= 500 {
+            failures.clear();
+        }
+        failures.insert(cache_key, (Instant::now() + GROQ_FAILURE_TTL, res.clone()));
     }
 
     /// Primary entry point: checks cache, then Groq API if key present, else offline heuristic
@@ -66,19 +96,33 @@ impl ContentMatcher {
 
         // 1. Check in-memory cache
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.get(&cache_key) {
                 return cached.clone();
+            }
+        }
+        {
+            let mut failures = self.failure_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((until, cached)) = failures.get(&cache_key) {
+                if Instant::now() < *until {
+                    return cached.clone();
+                }
+                failures.remove(&cache_key);
             }
         }
 
         let key = self.get_api_key();
 
-        // 2. Try Groq API if key is available
-        let result = if let Some(api_key) = key {
+        // 2. Try Groq API if key is available and not auth-blocked
+        let result = if let Some(api_key) = key.filter(|_| !self.is_auth_blocked()) {
             match self.evaluate_with_groq(&api_key, clean_task, clean_media).await {
                 Ok(res) => res,
-                Err(_) => self.evaluate_offline(clean_task, clean_media),
+                Err(err) => {
+                    let fallback = self.evaluate_offline(clean_task, clean_media);
+                    let is_auth_err = err.contains("401") || err.contains("403");
+                    self.record_failure(cache_key.clone(), &fallback, is_auth_err);
+                    fallback
+                }
             }
         } else {
             self.evaluate_offline(clean_task, clean_media)
@@ -86,7 +130,7 @@ impl ContentMatcher {
 
         // Cache successful Groq API evaluations with size bound (max 500 entries)
         if result.source == "groq_api" {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 500 {
                 cache.clear();
             }
@@ -113,17 +157,26 @@ impl ContentMatcher {
 
         let cache_key = (clean_task.to_lowercase(), clean_media.to_lowercase());
 
-        // 1. Check in-memory cache
+        // 1. Check in-memory success and failure backoff caches
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.get(&cache_key) {
                 return cached.clone();
             }
         }
+        {
+            let mut failures = self.failure_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((until, cached)) = failures.get(&cache_key) {
+                if Instant::now() < *until {
+                    return cached.clone();
+                }
+                failures.remove(&cache_key);
+            }
+        }
 
-        // 2. If Groq key is present, schedule background query with in-flight deduplication
-        if self.get_api_key().is_some() {
-            let mut pending = self.pending.lock().unwrap();
+        // 2. If Groq key is present and not auth-blocked, schedule background query with deduplication
+        if self.get_api_key().is_some() && !self.is_auth_blocked() {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.contains(&cache_key) {
                 pending.insert(cache_key.clone());
                 drop(pending);
@@ -134,7 +187,11 @@ impl ContentMatcher {
                 let pending_key = cache_key;
                 tauri::async_runtime::spawn(async move {
                     let _ = matcher_clone.is_aligned(&task_s, &media_s).await;
-                    matcher_clone.pending.lock().unwrap().remove(&pending_key);
+                    matcher_clone
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&pending_key);
                 });
             }
         }
@@ -357,6 +414,25 @@ mod tests {
         assert!(res.aligned);
         assert_eq!(res.source, "groq_api");
         assert_eq!(res.confidence, 0.99);
-        assert_eq!(matcher.cache.lock().unwrap().len(), 1);
+        assert_eq!(matcher.cache.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    }
+
+    #[test]
+    fn test_failure_backoff_cache_and_auth_reset() {
+        let matcher = ContentMatcher::new();
+        matcher.set_api_key(Some("gsk-bad".to_string()));
+        let key = ("task a".to_string(), "video b".to_string());
+        let fallback = matcher.evaluate_offline("task a", "video b");
+        matcher.record_failure(key.clone(), &fallback, true);
+
+        assert!(matcher.is_auth_blocked());
+        assert_eq!(
+            matcher.evaluate_monitor_alignment("Task A", "Video B").source,
+            "offline_heuristic"
+        );
+
+        matcher.set_api_key(Some("gsk-new".to_string()));
+        assert!(!matcher.is_auth_blocked());
+        assert!(matcher.failure_cache.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 }
