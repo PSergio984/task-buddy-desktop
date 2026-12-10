@@ -412,6 +412,15 @@ async fn record_barrier_bypass(
                     // Fail open locally on offline/expired token so the user is never
                     // locked out of their desktop behind always-on-top overlays.
                     eprintln!("[sync] Diversion penalty failed (allowing local bypass): {e}");
+                    penalty_res = Some(sync::DiversionPenaltyResult {
+                        applied: false,
+                        base_damage: 0.0,
+                        hp_lost: 0.0,
+                        damage_mitigated: 0.0,
+                        current_hp: 0.0,
+                        died: false,
+                        remote_failed: true,
+                    });
                 }
             }
         }
@@ -453,9 +462,9 @@ async fn record_barrier_bypass(
 
     let mut should_hide_immediately = true;
     if let Some(ref res) = penalty_res {
-        if res.applied {
-            // Keep window visible briefly so OverlayBarrierView can render the -HP banner
-            // before calling dismiss_overlay_window.
+        if res.applied || res.remote_failed {
+            // Keep window visible briefly so OverlayBarrierView can render the -HP or
+            // remote failure banner before calling dismiss_overlay_window.
             should_hide_immediately = false;
         }
     }

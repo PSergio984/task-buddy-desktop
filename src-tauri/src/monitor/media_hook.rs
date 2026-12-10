@@ -83,6 +83,12 @@ pub fn get_current_media_status() -> MediaStatus {
 
     let current_session: GlobalSystemMediaTransportControlsSession = match manager.GetCurrentSession() {
         Ok(s) => s,
+        Err(e) if e.code().is_err() => {
+            return MediaStatus {
+                lookup_failed: true,
+                ..MediaStatus::default()
+            };
+        }
         Err(_) => return MediaStatus::default(),
     };
 
@@ -92,9 +98,19 @@ pub fn get_current_media_status() -> MediaStatus {
         .unwrap_or_default();
 
     let mut is_playing = false;
-    if let Ok(playback_info) = current_session.GetPlaybackInfo() {
-        if let Ok(status) = playback_info.PlaybackStatus() {
-            is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let mut lookup_failed = false;
+    match current_session.GetPlaybackInfo() {
+        Ok(playback_info) => match playback_info.PlaybackStatus() {
+            Ok(status) => {
+                is_playing =
+                    status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+            }
+            Err(_) => {
+                lookup_failed = true;
+            }
+        },
+        Err(_) => {
+            lookup_failed = true;
         }
     }
 
@@ -124,6 +140,6 @@ pub fn get_current_media_status() -> MediaStatus {
         artist,
         source_app_id,
         metadata_missing,
-        lookup_failed: false,
+        lookup_failed,
     }
 }

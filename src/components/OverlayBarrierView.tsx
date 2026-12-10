@@ -12,6 +12,7 @@ interface DiversionPenaltyResult {
   damage_mitigated: number;
   current_hp: number;
   died: boolean;
+  remote_failed?: boolean;
 }
 
 interface OverlayBarrierViewProps {
@@ -136,21 +137,30 @@ export const OverlayBarrierView: React.FC<OverlayBarrierViewProps> = ({ isSecond
     bypassInFlightRef.current = true;
     cancelHold();
     try {
-      const penalty = await invoke<DiversionPenaltyResult | null>("record_barrier_bypass", {
-        reason: "barrier_force_bypass",
-      });
-      if (penalty && penalty.applied) {
+      let penalty: DiversionPenaltyResult | null = null;
+      try {
+        penalty = await invoke<DiversionPenaltyResult | null>("record_barrier_bypass", {
+          reason: "barrier_force_bypass",
+        });
+      } catch (err) {
+        console.error("Failed to record bypass penalty:", err);
+        setPenaltyFeedback("Failed to record bypass penalty remotely; dismissing barrier locally.");
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+
+      if (penalty?.applied) {
         setPenaltyFeedback(
           `⚠️ Focus Broken: -${penalty.hp_lost} HP (${penalty.damage_mitigated} HP absorbed by gear)`
         );
         await new Promise((resolve) => setTimeout(resolve, 1200));
+      } else if (penalty?.remote_failed) {
+        setPenaltyFeedback("Failed to record bypass penalty remotely; dismissing barrier locally.");
+        await new Promise((resolve) => setTimeout(resolve, 1200));
       }
-      await invoke("dismiss_overlay_window");
-    } catch (err) {
-      console.error("Failed to record bypass penalty:", err);
-      setPenaltyFeedback("Failed to record bypass penalty remotely; dismissing barrier locally.");
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      await invoke("dismiss_overlay_window").catch(() => {});
+
+      await invoke("dismiss_overlay_window").catch((err) => {
+        console.error("Failed to dismiss overlay window:", err);
+      });
     } finally {
       setPenaltyFeedback(null);
       bypassInFlightRef.current = false;

@@ -148,12 +148,14 @@ impl ContentMatcher {
         };
 
         // Cache successful Groq API evaluations with size bound (max 500 entries)
-        if result.source == "groq_api" && self.key_generation.load(Ordering::SeqCst) == request_gen {
+        if result.source == "groq_api" {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= 500 {
-                cache.clear();
+            if self.key_generation.load(Ordering::SeqCst) == request_gen {
+                if cache.len() >= 500 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, result.clone());
             }
-            cache.insert(cache_key, result.clone());
         }
 
         result

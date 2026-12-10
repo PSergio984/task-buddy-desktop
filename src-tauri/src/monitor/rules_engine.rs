@@ -35,6 +35,7 @@ pub enum EvaluationResult {
 pub struct RulesEngine {
     pub pause_started_at: Option<Instant>,
     pub was_playing: bool,
+    pub media_unavailable_since: Option<Instant>,
     pub custom_whitelist: HashSet<String>,
     pub custom_blacklist: HashSet<String>,
     pub shield_grace_until: Option<Instant>,
@@ -59,6 +60,7 @@ impl RulesEngine {
         self.bypass_grace_until = None;
         self.was_playing = false;
         self.pause_started_at = None;
+        self.media_unavailable_since = None;
     }
 
     pub fn update_rules(&mut self, rules: &[crate::db::ProcessRule]) {
@@ -89,9 +91,12 @@ impl RulesEngine {
         // In Free Time, barriers are 100% disabled
         if !is_focus_active {
             self.pause_started_at = None;
-            if !media.lookup_failed {
-                self.was_playing = media.is_playing;
-            }
+            self.media_unavailable_since = None;
+            self.was_playing = if media.lookup_failed {
+                false
+            } else {
+                media.is_playing
+            };
             return EvaluationResult::Allow {
                 reason: "Free Time active (0 barriers)",
             };
@@ -197,10 +202,19 @@ impl RulesEngine {
 
         // 6. Media playback tracking
         if media.lookup_failed {
+            if self.was_playing {
+                let since = self.media_unavailable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(CODING_GRACE_BUFFER_SECS) {
+                    return EvaluationResult::TriggerBarrier {
+                        reason: "Media playback status unavailable for >30s",
+                    };
+                }
+            }
             return EvaluationResult::Allow {
                 reason: "Media status temporarily unavailable",
             };
         }
+        self.media_unavailable_since = None;
 
         if media.is_playing {
             self.was_playing = true;
@@ -430,5 +444,30 @@ mod tests {
             }
         );
         assert!(engine.pause_started_at.is_none());
+    }
+
+    #[test]
+    fn test_media_lookup_failed_triggers_barrier_after_grace_and_free_time_clears_was_playing() {
+        let mut engine = RulesEngine::new();
+        engine.was_playing = true;
+        engine.media_unavailable_since = Some(Instant::now() - Duration::from_secs(31));
+
+        let win = dummy_window("explorer.exe");
+        let med = MediaStatus {
+            lookup_failed: true,
+            ..MediaStatus::default()
+        };
+        let res = engine.evaluate(true, &win, &med, true);
+        assert_eq!(
+            res,
+            EvaluationResult::TriggerBarrier {
+                reason: "Media playback status unavailable for >30s"
+            }
+        );
+
+        let free_res = engine.evaluate(false, &win, &med, true);
+        assert_eq!(free_res, EvaluationResult::Allow { reason: "Free Time active (0 barriers)" });
+        assert!(!engine.was_playing);
+        assert!(engine.media_unavailable_since.is_none());
     }
 }
