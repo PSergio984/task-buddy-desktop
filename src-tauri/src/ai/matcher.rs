@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ pub struct ContentMatcher {
     cache: Arc<Mutex<HashMap<(String, String), MatchResult>>>,
     failure_cache: Arc<Mutex<FailureCache>>,
     auth_blocked: Arc<Mutex<bool>>,
+    key_generation: Arc<AtomicU64>,
     pending: Arc<Mutex<HashSet<(String, String)>>>,
     client: reqwest::Client,
 }
@@ -31,6 +33,7 @@ impl Default for ContentMatcher {
             cache: Arc::new(Mutex::new(HashMap::new())),
             failure_cache: Arc::new(Mutex::new(HashMap::new())),
             auth_blocked: Arc::new(Mutex::new(false)),
+            key_generation: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(Mutex::new(HashSet::new())),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -48,6 +51,7 @@ impl ContentMatcher {
     pub fn set_api_key(&self, key: Option<String>) {
         let mut lock = self.api_key.lock().unwrap_or_else(|e| e.into_inner());
         *lock = key.filter(|k| !k.trim().is_empty());
+        self.key_generation.fetch_add(1, Ordering::SeqCst);
         *self.auth_blocked.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.failure_cache
@@ -64,11 +68,26 @@ impl ContentMatcher {
             .clone()
     }
 
+    fn get_api_key_with_generation(&self) -> (Option<String>, u64) {
+        let lock = self.api_key.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.key_generation.load(Ordering::SeqCst);
+        (lock.clone(), generation)
+    }
+
     fn is_auth_blocked(&self) -> bool {
         *self.auth_blocked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn record_failure(&self, cache_key: (String, String), res: &MatchResult, is_auth_err: bool) {
+    fn record_failure(
+        &self,
+        cache_key: (String, String),
+        res: &MatchResult,
+        is_auth_err: bool,
+        request_gen: u64,
+    ) {
+        if self.key_generation.load(Ordering::SeqCst) != request_gen {
+            return;
+        }
         if is_auth_err {
             *self.auth_blocked.lock().unwrap_or_else(|e| e.into_inner()) = true;
         }
@@ -111,7 +130,7 @@ impl ContentMatcher {
             }
         }
 
-        let key = self.get_api_key();
+        let (key, request_gen) = self.get_api_key_with_generation();
 
         // 2. Try Groq API if key is available and not auth-blocked
         let result = if let Some(api_key) = key.filter(|_| !self.is_auth_blocked()) {
@@ -120,7 +139,7 @@ impl ContentMatcher {
                 Err(err) => {
                     let fallback = self.evaluate_offline(clean_task, clean_media);
                     let is_auth_err = err.contains("401") || err.contains("403");
-                    self.record_failure(cache_key.clone(), &fallback, is_auth_err);
+                    self.record_failure(cache_key.clone(), &fallback, is_auth_err, request_gen);
                     fallback
                 }
             }
@@ -129,7 +148,7 @@ impl ContentMatcher {
         };
 
         // Cache successful Groq API evaluations with size bound (max 500 entries)
-        if result.source == "groq_api" {
+        if result.source == "groq_api" && self.key_generation.load(Ordering::SeqCst) == request_gen {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 500 {
                 cache.clear();
@@ -421,9 +440,10 @@ mod tests {
     fn test_failure_backoff_cache_and_auth_reset() {
         let matcher = ContentMatcher::new();
         matcher.set_api_key(Some("gsk-bad".to_string()));
+        let (_, gen1) = matcher.get_api_key_with_generation();
         let key = ("task a".to_string(), "video b".to_string());
         let fallback = matcher.evaluate_offline("task a", "video b");
-        matcher.record_failure(key.clone(), &fallback, true);
+        matcher.record_failure(key.clone(), &fallback, true, gen1);
 
         assert!(matcher.is_auth_blocked());
         assert_eq!(
@@ -432,6 +452,11 @@ mod tests {
         );
 
         matcher.set_api_key(Some("gsk-new".to_string()));
+        assert!(!matcher.is_auth_blocked());
+        assert!(matcher.failure_cache.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // A late failure from the previous key generation must not block the newly configured key
+        matcher.record_failure(key, &fallback, true, gen1);
         assert!(!matcher.is_auth_blocked());
         assert!(matcher.failure_cache.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }

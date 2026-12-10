@@ -49,6 +49,44 @@ fn hide_all_overlays(app: &AppHandle) {
     }
 }
 
+struct InstanceGuard {
+    handle: isize,
+}
+
+impl InstanceGuard {
+    fn acquire(mutex_name: &str) -> Result<Self, String> {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let wide_name = HSTRING::from(mutex_name);
+        let handle = unsafe { CreateMutexW(None, false, &wide_name) }
+            .map_err(|e| format!("Failed to create single-instance mutex: {e}"))?;
+
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err("Another instance of Task Buddy Desktop is already running".to_string());
+        }
+
+        Ok(Self {
+            handle: handle.0 as isize,
+        })
+    }
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        if self.handle != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionState {
     pub session_id: String,
@@ -338,13 +376,14 @@ async fn record_barrier_bypass(
     token: Option<String>,
     reason: Option<String>,
 ) -> Result<Option<sync::DiversionPenaltyResult>, String> {
-    let (sess_id, remote_id, auth_token, is_active) = {
+    let (sess_id, remote_id, auth_token, is_active, captured_gen) = {
         let session = lock_or_recover(&state.session);
         (
             session.session_id.clone(),
             session.remote_session_id,
             token.or_else(|| session.backend_token.clone()),
             session.is_focus_active,
+            state.session_generation.load(Ordering::SeqCst),
         )
     };
 
@@ -378,13 +417,16 @@ async fn record_barrier_bypass(
         }
     }
 
-    // Recheck session ID to ensure the session hasn't changed or ended during the remote await
+    // Recheck session ID and generation to ensure the session hasn't changed or ended during the remote await
     let mut session_changed = false;
     let mut snapshot_opt = None;
     {
         let mut session = lock_or_recover(&state.session);
-        session.is_overlay_visible = false;
-        if session.session_id == sess_id && session.is_focus_active {
+        if state.session_generation.load(Ordering::SeqCst) == captured_gen
+            && session.session_id == sess_id
+            && session.is_focus_active
+        {
+            session.is_overlay_visible = false;
             session.diversion_count += 1;
             session_changed = true;
             snapshot_opt = Some(session.clone());
@@ -417,7 +459,7 @@ async fn record_barrier_bypass(
             should_hide_immediately = false;
         }
     }
-    if should_hide_immediately {
+    if session_changed && should_hide_immediately {
         hide_all_overlays(&app);
     }
     Ok(penalty_res)
@@ -639,6 +681,10 @@ pub fn run() {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            let instance_guard = InstanceGuard::acquire("Local\\TaskBuddyDesktopSingleInstance")
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
+            app.manage(instance_guard);
+
             let app_data = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let _ = std::fs::create_dir_all(&app_data);
             let db_path = app_data.join("task_buddy_desktop.db");
@@ -934,4 +980,25 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InstanceGuard;
+
+    #[test]
+    fn test_instance_guard_prevents_second_acquire_until_dropped() {
+        let name = format!(
+            "Local\\TaskBuddyTestMutex_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let guard1 = InstanceGuard::acquire(&name).expect("first acquire should succeed");
+        assert!(
+            InstanceGuard::acquire(&name).is_err(),
+            "second acquire while first is held should fail"
+        );
+        drop(guard1);
+        let _guard2 = InstanceGuard::acquire(&name).expect("acquire after drop should succeed");
+    }
 }

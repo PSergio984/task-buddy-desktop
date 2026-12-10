@@ -158,6 +158,10 @@ export const DashboardView: React.FC = () => {
       // Best-effort remote sync
     } finally {
       syncInFlightRef.current = false;
+      if (syncPendingRef.current && authTokenRef.current.trim()) {
+        syncPendingRef.current = false;
+        void syncRemote();
+      }
     }
   };
 

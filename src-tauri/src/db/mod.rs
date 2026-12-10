@@ -225,7 +225,15 @@ impl Database {
         let conn = self.lock_conn();
         conn.execute(
             r#"UPDATE focus_sessions
-               SET status = 'aborted', ended_at = COALESCE(ended_at, ?1)
+               SET status = 'aborted',
+                   ended_at = COALESCE(ended_at, ?1),
+                   actual_duration_seconds = CASE
+                       WHEN actual_duration_seconds > 0 THEN actual_duration_seconds
+                       ELSE COALESCE(
+                           CAST(ROUND(MAX(0, (julianday(COALESCE(ended_at, ?1)) - julianday(started_at)) * 86400)) AS INTEGER),
+                           0
+                       )
+                   END
                WHERE status = 'running'"#,
             params![ended_at],
         )
@@ -353,5 +361,6 @@ mod tests {
         let rows = db.get_recent_sessions(5).unwrap();
         assert_eq!(rows[0].status, "aborted");
         assert!(rows[0].ended_at.is_some());
+        assert_eq!(rows[0].actual_duration_seconds, 3600);
     }
 }

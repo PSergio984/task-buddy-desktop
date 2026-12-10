@@ -148,8 +148,11 @@ export const OverlayBarrierView: React.FC<OverlayBarrierViewProps> = ({ isSecond
       await invoke("dismiss_overlay_window");
     } catch (err) {
       console.error("Failed to record bypass penalty:", err);
+      setPenaltyFeedback("Failed to record bypass penalty remotely; dismissing barrier locally.");
+      await new Promise((resolve) => setTimeout(resolve, 1200));
       await invoke("dismiss_overlay_window").catch(() => {});
     } finally {
+      setPenaltyFeedback(null);
       bypassInFlightRef.current = false;
     }
   };

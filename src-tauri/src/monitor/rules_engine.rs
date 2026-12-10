@@ -89,7 +89,9 @@ impl RulesEngine {
         // In Free Time, barriers are 100% disabled
         if !is_focus_active {
             self.pause_started_at = None;
-            self.was_playing = media.is_playing;
+            if !media.lookup_failed {
+                self.was_playing = media.is_playing;
+            }
             return EvaluationResult::Allow {
                 reason: "Free Time active (0 barriers)",
             };
@@ -194,6 +196,12 @@ impl RulesEngine {
         }
 
         // 6. Media playback tracking
+        if media.lookup_failed {
+            return EvaluationResult::Allow {
+                reason: "Media status temporarily unavailable",
+            };
+        }
+
         if media.is_playing {
             self.was_playing = true;
             self.pause_started_at = None;
@@ -259,6 +267,7 @@ mod tests {
             artist: "".to_string(),
             source_app_id: "".to_string(),
             metadata_missing: false,
+            lookup_failed: false,
         }
     }
 
@@ -399,6 +408,27 @@ mod tests {
         let res = engine.evaluate(true, &win, &med, true);
         assert_eq!(res, EvaluationResult::TriggerBarrier { reason: "Blacklisted distraction application active" });
         assert!(!engine.was_playing);
+        assert!(engine.pause_started_at.is_none());
+    }
+
+    #[test]
+    fn test_media_lookup_failed_does_not_advance_pause_timer() {
+        let mut engine = RulesEngine::new();
+        engine.was_playing = true;
+
+        let win = dummy_window("explorer.exe");
+        let med = MediaStatus {
+            lookup_failed: true,
+            ..MediaStatus::default()
+        };
+        let res = engine.evaluate(true, &win, &med, true);
+
+        assert_eq!(
+            res,
+            EvaluationResult::Allow {
+                reason: "Media status temporarily unavailable"
+            }
+        );
         assert!(engine.pause_started_at.is_none());
     }
 }

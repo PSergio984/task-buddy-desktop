@@ -12,6 +12,8 @@ pub struct MediaStatus {
     pub artist: String,
     pub source_app_id: String,
     pub metadata_missing: bool,
+    #[serde(default)]
+    pub lookup_failed: bool,
 }
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +58,10 @@ pub fn get_current_media_status() -> MediaStatus {
             if !LOGGED_REQUEST_ASYNC_ERR.swap(true, Ordering::Relaxed) {
                 eprintln!("[media_hook] WinRT RequestAsync failed (logged once): {e:?}");
             }
-            return MediaStatus::default();
+            return MediaStatus {
+                lookup_failed: true,
+                ..MediaStatus::default()
+            };
         }
     };
 
@@ -69,7 +74,10 @@ pub fn get_current_media_status() -> MediaStatus {
             if !LOGGED_JOIN_ERR.swap(true, Ordering::Relaxed) {
                 eprintln!("[media_hook] SessionManager join failed (logged once): {e:?}");
             }
-            return MediaStatus::default();
+            return MediaStatus {
+                lookup_failed: true,
+                ..MediaStatus::default()
+            };
         }
     };
 
@@ -116,5 +124,6 @@ pub fn get_current_media_status() -> MediaStatus {
         artist,
         source_app_id,
         metadata_missing,
+        lookup_failed: false,
     }
 }
