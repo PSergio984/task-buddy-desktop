@@ -194,6 +194,8 @@ pub struct DiversionPenaltyResult {
     pub damage_mitigated: f32,
     pub current_hp: f32,
     pub died: bool,
+    #[serde(default)]
+    pub remote_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

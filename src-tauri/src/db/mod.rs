@@ -61,8 +61,12 @@ impl Database {
         Ok(db)
     }
 
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn init_schema(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
 
         conn.execute_batch(
             r#"
@@ -136,7 +140,7 @@ impl Database {
     }
 
     pub fn get_rules(&self) -> Result<Vec<ProcessRule>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare("SELECT id, process_name, category, created_at FROM local_rules ORDER BY process_name ASC")?;
         let rows = stmt.query_map([], |row| {
             Ok(ProcessRule {
@@ -155,7 +159,7 @@ impl Database {
     }
 
     pub fn add_rule(&self, process_name: &str, category: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let name = process_name.trim().to_lowercase();
         conn.execute(
             "INSERT INTO local_rules (process_name, category) VALUES (?1, ?2)
@@ -166,7 +170,7 @@ impl Database {
     }
 
     pub fn delete_rule(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let affected = conn.execute("DELETE FROM local_rules WHERE id = ?1", params![id])?;
         if affected == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -175,7 +179,7 @@ impl Database {
     }
 
     pub fn insert_session(&self, record: &FocusSessionRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             r#"INSERT INTO focus_sessions 
                (id, task_id, task_title, started_at, ended_at, target_duration_minutes, actual_duration_seconds, status, diversion_count, synced_to_backend)
@@ -204,7 +208,7 @@ impl Database {
         status: &str,
         diversion_count: u32,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let affected = conn.execute(
             r#"UPDATE focus_sessions 
                SET ended_at = ?2, actual_duration_seconds = ?3, status = ?4, diversion_count = ?5
@@ -217,8 +221,26 @@ impl Database {
         Ok(())
     }
 
+    pub fn abort_orphaned_running_sessions(&self, ended_at: &str) -> Result<usize> {
+        let conn = self.lock_conn();
+        conn.execute(
+            r#"UPDATE focus_sessions
+               SET status = 'aborted',
+                   ended_at = COALESCE(ended_at, ?1),
+                   actual_duration_seconds = CASE
+                       WHEN actual_duration_seconds > 0 THEN actual_duration_seconds
+                       ELSE COALESCE(
+                           CAST(ROUND(MAX(0, (julianday(COALESCE(ended_at, ?1)) - julianday(started_at)) * 86400)) AS INTEGER),
+                           0
+                       )
+                   END
+               WHERE status = 'running'"#,
+            params![ended_at],
+        )
+    }
+
     pub fn get_recent_sessions(&self, limit: u32) -> Result<Vec<FocusSessionRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             r#"SELECT id, task_id, task_title, started_at, ended_at, target_duration_minutes, actual_duration_seconds, status, diversion_count, synced_to_backend
                FROM focus_sessions ORDER BY started_at DESC LIMIT ?1"#
@@ -246,7 +268,7 @@ impl Database {
     }
 
     pub fn record_diversion(&self, record: &DiversionEventRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             r#"INSERT INTO diversion_events (id, session_id, timestamp, trigger_type, detected_title, bypassed)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#,
@@ -316,5 +338,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_abort_orphaned_running_sessions() {
+        let db = Database::new_in_memory().unwrap();
+        let rec = FocusSessionRecord {
+            id: "sess_orphan".to_string(),
+            task_id: None,
+            task_title: "Crashed session".to_string(),
+            started_at: "2026-12-10T00:00:00Z".to_string(),
+            ended_at: None,
+            target_duration_minutes: 25,
+            actual_duration_seconds: 0,
+            status: "running".to_string(),
+            diversion_count: 0,
+            synced_to_backend: false,
+        };
+        db.insert_session(&rec).unwrap();
+        let affected = db.abort_orphaned_running_sessions("2026-12-10T01:00:00Z").unwrap();
+        assert_eq!(affected, 1);
+        let rows = db.get_recent_sessions(5).unwrap();
+        assert_eq!(rows[0].status, "aborted");
+        assert!(rows[0].ended_at.is_some());
+        assert_eq!(rows[0].actual_duration_seconds, 3600);
     }
 }

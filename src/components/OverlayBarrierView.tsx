@@ -12,6 +12,7 @@ interface DiversionPenaltyResult {
   damage_mitigated: number;
   current_hp: number;
   died: boolean;
+  remote_failed?: boolean;
 }
 
 interface OverlayBarrierViewProps {
@@ -25,12 +26,16 @@ export const OverlayBarrierView: React.FC<OverlayBarrierViewProps> = ({ isSecond
   const [penaltyFeedback, setPenaltyFeedback] = useState<string | null>(null);
   const holdStartTimeRef = useRef<number | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const bypassInFlightRef = useRef(false);
 
   useEffect(() => {
     const checkStatus = () => {
-      invoke<{ shield_spent: boolean }>("get_session_status")
+      invoke<{ shield_spent: boolean; is_overlay_visible?: boolean }>("get_session_status")
         .then((sess) => {
           setShieldAvailable(!sess.shield_spent);
+          if (!sess.is_overlay_visible && !bypassInFlightRef.current) {
+            setPenaltyFeedback(null);
+          }
         })
         .catch(console.error);
     };
@@ -98,6 +103,7 @@ export const OverlayBarrierView: React.FC<OverlayBarrierViewProps> = ({ isSecond
   }, []);
 
   const startHold = () => {
+    if (bypassInFlightRef.current) return;
     setIsHolding(true);
     isHoldingRef.current = true;
     holdStartTimeRef.current = performance.now();
@@ -127,24 +133,37 @@ export const OverlayBarrierView: React.FC<OverlayBarrierViewProps> = ({ isSecond
   };
 
   const completeBypass = async () => {
+    if (bypassInFlightRef.current) return;
+    bypassInFlightRef.current = true;
     cancelHold();
     try {
-      const penalty = await invoke<DiversionPenaltyResult | null>("record_barrier_bypass", {
-        reason: "barrier_force_bypass",
-      });
-      if (penalty && penalty.applied) {
+      let penalty: DiversionPenaltyResult | null = null;
+      try {
+        penalty = await invoke<DiversionPenaltyResult | null>("record_barrier_bypass", {
+          reason: "barrier_force_bypass",
+        });
+      } catch (err) {
+        console.error("Failed to record bypass penalty:", err);
+        setPenaltyFeedback("Failed to record bypass penalty remotely; dismissing barrier locally.");
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+
+      if (penalty?.applied) {
         setPenaltyFeedback(
           `⚠️ Focus Broken: -${penalty.hp_lost} HP (${penalty.damage_mitigated} HP absorbed by gear)`
         );
-        setTimeout(async () => {
-          await invoke("dismiss_overlay_window");
-        }, 1200);
-      } else {
-        await invoke("dismiss_overlay_window");
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      } else if (penalty?.remote_failed) {
+        setPenaltyFeedback("Failed to record bypass penalty remotely; dismissing barrier locally.");
+        await new Promise((resolve) => setTimeout(resolve, 1200));
       }
-    } catch (err) {
-      console.error("Failed to record bypass penalty:", err);
-      setPenaltyFeedback("Failed to record bypass penalty. Barrier remains locked.");
+
+      await invoke("dismiss_overlay_window").catch((err) => {
+        console.error("Failed to dismiss overlay window:", err);
+      });
+    } finally {
+      setPenaltyFeedback(null);
+      bypassInFlightRef.current = false;
     }
   };
 

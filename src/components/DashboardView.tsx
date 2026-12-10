@@ -129,23 +129,42 @@ export const DashboardView: React.FC = () => {
     }
   };
 
+  const authTokenRef = useRef(committedToken);
+  authTokenRef.current = committedToken;
+  const syncInFlightRef = useRef(false);
+  const syncPendingRef = useRef(false);
+
   const syncRemote = async () => {
-    if (!committedToken.trim()) return;
+    if (!authTokenRef.current.trim()) return;
+    if (syncInFlightRef.current) {
+      syncPendingRef.current = true;
+      return;
+    }
+    syncInFlightRef.current = true;
     try {
-      const res = await invoke<any>("sync_remote_session", { token: committedToken.trim() });
-      if (res?.current_phase?.minutes) {
-        setSession((prev) => ({
-          ...prev,
-          duration_minutes: res.current_phase.minutes,
-        }));
-      }
+      do {
+        syncPendingRef.current = false;
+        const tok = authTokenRef.current.trim();
+        if (!tok) break;
+        const res = await invoke<any>("sync_remote_session", { token: tok });
+        if (res?.current_phase?.minutes) {
+          setSession((prev) => ({
+            ...prev,
+            duration_minutes: res.current_phase.minutes,
+          }));
+        }
+      } while (syncPendingRef.current && authTokenRef.current.trim());
     } catch {
       // Best-effort remote sync
+    } finally {
+      syncInFlightRef.current = false;
+      if (syncPendingRef.current && authTokenRef.current.trim()) {
+        syncPendingRef.current = false;
+        void syncRemote();
+      }
     }
   };
 
-  const authTokenRef = useRef(committedToken);
-  authTokenRef.current = committedToken;
   const hudPinnedRef = useRef(hudPinned);
   hudPinnedRef.current = hudPinned;
   const glanceTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -304,22 +323,9 @@ export const DashboardView: React.FC = () => {
           buffer = (lines.pop() || "") + leftover;
 
           for (const chunk of lines) {
-            for (const line of chunk.split("\n")) {
-              if (line.startsWith("data:")) {
-                try {
-                  const stateUpdate = await invoke<any>("sync_remote_session", {
-                    token: committedToken.trim(),
-                  });
-                  if (stateUpdate?.current_phase?.minutes) {
-                    setSession((prev) => ({
-                      ...prev,
-                      duration_minutes: stateUpdate.current_phase.minutes,
-                    }));
-                  }
-                } catch {
-                  // Silent decode parse
-                }
-              }
+            const hasDataLine = chunk.split("\n").some((line) => line.startsWith("data:"));
+            if (hasDataLine) {
+              await syncRemote();
             }
           }
         }

@@ -16,6 +16,17 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_record_id(prefix: &str) -> String {
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{}_{seq}", Utc::now().timestamp_millis())
+}
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn show_all_overlays(app: &AppHandle) {
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_always_on_top(true);
@@ -34,6 +45,44 @@ fn hide_all_overlays(app: &AppHandle) {
     for (label, window) in app.webview_windows() {
         if label.starts_with("overlay") {
             let _ = window.hide();
+        }
+    }
+}
+
+struct InstanceGuard {
+    handle: isize,
+}
+
+impl InstanceGuard {
+    fn acquire(mutex_name: &str) -> Result<Self, String> {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let wide_name = HSTRING::from(mutex_name);
+        let handle = unsafe { CreateMutexW(None, false, &wide_name) }
+            .map_err(|e| format!("Failed to create single-instance mutex: {e}"))?;
+
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err("Another instance of Task Buddy Desktop is already running".to_string());
+        }
+
+        Ok(Self {
+            handle: handle.0 as isize,
+        })
+    }
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        if self.handle != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut core::ffi::c_void));
+            }
         }
     }
 }
@@ -67,7 +116,7 @@ pub struct AppState {
 
 #[tauri::command]
 fn get_session_status(state: State<'_, AppState>) -> SessionState {
-    let session = state.session.lock().unwrap();
+    let session = lock_or_recover(&state.session);
     let current_elapsed = if session.is_focus_active {
         session.elapsed_seconds
             + session
@@ -116,26 +165,9 @@ fn delete_local_rule(state: State<'_, AppState>, id: i64) -> Result<(), String> 
 }
 
 #[tauri::command]
-fn get_recent_sessions(
-    state: State<'_, AppState>,
-    limit: u32,
-) -> Result<Vec<db::FocusSessionRecord>, String> {
-    state.db.get_recent_sessions(limit).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn set_groq_api_key(state: State<'_, AppState>, key: Option<String>) -> Result<(), String> {
     state.matcher.set_api_key(key);
     Ok(())
-}
-
-#[tauri::command]
-async fn check_content_alignment(
-    state: State<'_, AppState>,
-    task_title: String,
-    media_title: String,
-) -> Result<ai::MatchResult, String> {
-    Ok(state.matcher.is_aligned(&task_title, &media_title).await)
 }
 
 fn internal_start_session(
@@ -146,7 +178,7 @@ fn internal_start_session(
     remote_id: Option<i64>,
     token: Option<String>,
 ) -> Result<SessionState, String> {
-    let mut session = state.session.lock().unwrap();
+    let mut session = lock_or_recover(&state.session);
 
     // If a session was already active, finalize its previous SQLite record
     if session.is_focus_active && !session.session_id.is_empty() {
@@ -172,7 +204,7 @@ fn internal_start_session(
         }
     }
 
-    let session_uuid = format!("sess_{}", Utc::now().timestamp_millis());
+    let session_uuid = next_record_id("sess");
     let clean_title = if task_title.trim().is_empty() {
         "Deep Work".to_string()
     } else {
@@ -217,19 +249,21 @@ fn internal_start_session(
     let snapshot = session.clone();
     drop(session);
 
+    lock_or_recover(&state.rules).reset_session_state();
+
     let _ = app.emit("session-changed", &snapshot);
     Ok(snapshot)
 }
 
 fn internal_end_session(app: &AppHandle, state: &AppState) -> SessionState {
     state.session_generation.fetch_add(1, Ordering::SeqCst);
-    let mut session = state.session.lock().unwrap();
+    let mut session = lock_or_recover(&state.session);
     let was_active = session.is_focus_active;
     session.is_focus_active = false;
     session.is_overlay_visible = false;
 
-    let sess_id = session.session_id.clone();
-    let remote_id = session.remote_session_id;
+    let sess_id = std::mem::take(&mut session.session_id);
+    let remote_id = session.remote_session_id.take();
     let token = session.backend_token.clone();
     let actual_sec = session.elapsed_seconds
         + session
@@ -239,6 +273,8 @@ fn internal_end_session(app: &AppHandle, state: &AppState) -> SessionState {
     let div_count = session.diversion_count;
     session.elapsed_seconds = actual_sec;
     session.started_at_instant = None;
+    session.shield_spent = false;
+    session.tactical_shield_until = None;
 
     if was_active && !sess_id.is_empty() {
         let _ = state.db.update_session_end(
@@ -263,6 +299,8 @@ fn internal_end_session(app: &AppHandle, state: &AppState) -> SessionState {
 
     let snapshot = session.clone();
     drop(session);
+
+    lock_or_recover(&state.rules).reset_session_state();
 
     let _ = app.emit("session-changed", &snapshot);
     snapshot
@@ -321,42 +359,10 @@ async fn end_focus_session(app: AppHandle, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 fn trigger_barrier(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let mut session = state.session.lock().unwrap();
+    let mut session = lock_or_recover(&state.session);
     session.is_overlay_visible = true;
 
     show_all_overlays(&app);
-
-    let snapshot = session.clone();
-    let _ = app.emit("session-changed", &snapshot);
-    Ok(())
-}
-
-#[tauri::command]
-fn dismiss_barrier(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let mut session = state.session.lock().unwrap();
-    session.is_overlay_visible = false;
-    session.diversion_count += 1;
-
-    let sess_id = session.session_id.clone();
-
-    // Log bypass in SQLite
-    let div_record = db::DiversionEventRecord {
-        id: format!("div_{}", Utc::now().timestamp_millis()),
-        session_id: sess_id,
-        timestamp: Utc::now().to_rfc3339(),
-        trigger_type: "manual_bypass".to_string(),
-        detected_title: None,
-        bypassed: true,
-    };
-    let _ = state.db.record_diversion(&div_record);
-
-    state
-        .rules
-        .lock()
-        .unwrap()
-        .grant_bypass_grace(Duration::from_secs(60));
-
-    hide_all_overlays(&app);
 
     let snapshot = session.clone();
     let _ = app.emit("session-changed", &snapshot);
@@ -370,17 +376,22 @@ async fn record_barrier_bypass(
     token: Option<String>,
     reason: Option<String>,
 ) -> Result<Option<sync::DiversionPenaltyResult>, String> {
-    let (sess_id, remote_id, auth_token, is_active) = {
-        let session = state.session.lock().unwrap();
+    let (sess_id, remote_id, auth_token, is_active, captured_gen) = {
+        let session = lock_or_recover(&state.session);
         (
             session.session_id.clone(),
             session.remote_session_id,
             token.or_else(|| session.backend_token.clone()),
             session.is_focus_active,
+            state.session_generation.load(Ordering::SeqCst),
         )
     };
 
     if !is_active || sess_id.is_empty() {
+        let mut session = lock_or_recover(&state.session);
+        session.is_overlay_visible = false;
+        drop(session);
+        hide_all_overlays(&app);
         return Ok(None);
     }
 
@@ -389,21 +400,41 @@ async fn record_barrier_bypass(
 
     if let Some(tok) = auth_token {
         if !tok.trim().is_empty() {
-            let res = state
+            match state
                 .sync_client
                 .record_diversion_penalty(&tok, remote_id, &trigger_reason, 15.0)
-                .await?;
-            penalty_res = Some(res);
+                .await
+            {
+                Ok(res) => {
+                    penalty_res = Some(res);
+                }
+                Err(e) => {
+                    // Fail open locally on offline/expired token so the user is never
+                    // locked out of their desktop behind always-on-top overlays.
+                    eprintln!("[sync] Diversion penalty failed (allowing local bypass): {e}");
+                    penalty_res = Some(sync::DiversionPenaltyResult {
+                        applied: false,
+                        base_damage: 0.0,
+                        hp_lost: 0.0,
+                        damage_mitigated: 0.0,
+                        current_hp: 0.0,
+                        died: false,
+                        remote_failed: true,
+                    });
+                }
+            }
         }
     }
 
-    // Only mutate session, log SQLite diversion, and grant grace after penalty call succeeds
-    // Recheck session ID to ensure the session hasn't changed or ended during the remote await
+    // Recheck session ID and generation to ensure the session hasn't changed or ended during the remote await
     let mut session_changed = false;
     let mut snapshot_opt = None;
     {
-        let mut session = state.session.lock().unwrap();
-        if session.session_id == sess_id && session.is_focus_active {
+        let mut session = lock_or_recover(&state.session);
+        if state.session_generation.load(Ordering::SeqCst) == captured_gen
+            && session.session_id == sess_id
+            && session.is_focus_active
+        {
             session.is_overlay_visible = false;
             session.diversion_count += 1;
             session_changed = true;
@@ -413,7 +444,7 @@ async fn record_barrier_bypass(
 
     if session_changed {
         let div_record = db::DiversionEventRecord {
-            id: format!("div_{}", Utc::now().timestamp_millis()),
+            id: next_record_id("div"),
             session_id: sess_id,
             timestamp: Utc::now().to_rfc3339(),
             trigger_type: trigger_reason,
@@ -422,29 +453,37 @@ async fn record_barrier_bypass(
         };
         let _ = state.db.record_diversion(&div_record);
 
-        state
-            .rules
-            .lock()
-            .unwrap()
-            .grant_bypass_grace(Duration::from_secs(60));
+        lock_or_recover(&state.rules).grant_bypass_grace(Duration::from_secs(60));
 
         if let Some(snapshot) = snapshot_opt {
             let _ = app.emit("session-changed", &snapshot);
         }
     }
 
+    let mut should_hide_immediately = true;
+    if let Some(ref res) = penalty_res {
+        if res.applied || res.remote_failed {
+            // Keep window visible briefly so OverlayBarrierView can render the -HP or
+            // remote failure banner before calling dismiss_overlay_window.
+            should_hide_immediately = false;
+        }
+    }
+    if session_changed && should_hide_immediately {
+        hide_all_overlays(&app);
+    }
     Ok(penalty_res)
 }
 
 #[tauri::command]
-fn dismiss_overlay_window(app: AppHandle) -> Result<(), String> {
+fn dismiss_overlay_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    lock_or_recover(&state.session).is_overlay_visible = false;
     hide_all_overlays(&app);
     Ok(())
 }
 
 #[tauri::command]
 fn activate_tactical_shield(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let mut session = state.session.lock().unwrap();
+    let mut session = lock_or_recover(&state.session);
     if session.shield_spent {
         return Err("Tactical shield already expended for this session".to_string());
     }
@@ -484,12 +523,17 @@ async fn sync_remote_session(
     }
 
     if let Some(ref remote) = remote_state {
-        let mut session = state.session.lock().unwrap();
+        let mut session = lock_or_recover(&state.session);
         if state.session_generation.load(Ordering::SeqCst) != sync_gen {
             return Ok(None);
         }
 
         session.backend_token = Some(token.clone());
+
+        // Never allow background remote sync to clobber an active local-only focus session
+        if session.is_focus_active && session.remote_session_id.is_none() {
+            return Ok(remote_state);
+        }
 
         if remote.is_active {
             let mut changed = false;
@@ -507,11 +551,13 @@ async fn sync_remote_session(
                         session.is_overlay_visible = false;
                         hide_all_overlays(&app);
                     } else {
-                        // Resumed focus
+                        // Resumed focus: clear any leftover test overlay flag from Free Time
+                        session.is_overlay_visible = false;
+                        hide_all_overlays(&app);
                         session.started_at_instant = Some(std::time::Instant::now());
                     }
                     if should_be_active && session.session_id.is_empty() && session.remote_session_id == remote.session_id {
-                        let new_id = format!("sync_{}", Utc::now().timestamp_millis());
+                        let new_id = next_record_id("sync");
                         session.session_id = new_id.clone();
                         session.elapsed_seconds = 0;
                         session.started_at_instant = Some(std::time::Instant::now());
@@ -563,9 +609,11 @@ async fn sync_remote_session(
                         session.diversion_count,
                     );
                 }
-                let new_id = format!("sync_{}", Utc::now().timestamp_millis());
+                let new_id = next_record_id("sync");
                 session.session_id = new_id.clone();
                 session.remote_session_id = remote.session_id;
+                session.is_overlay_visible = false;
+                hide_all_overlays(&app);
                 session.elapsed_seconds = 0;
                 session.started_at_instant = if session.is_focus_active {
                     Some(std::time::Instant::now())
@@ -590,6 +638,7 @@ async fn sync_remote_session(
                 };
                 let _ = state.db.insert_session(&record);
                 changed = true;
+                lock_or_recover(&state.rules).reset_session_state();
             }
             if changed {
                 let snapshot = session.clone();
@@ -599,7 +648,7 @@ async fn sync_remote_session(
             // Synchronized remote session ended -> finalize local row and drop to Free Time
             session.is_focus_active = false;
             session.is_overlay_visible = false;
-            let sess_id = session.session_id.clone();
+            let sess_id = std::mem::take(&mut session.session_id);
             let ended_at = Utc::now().to_rfc3339();
             let actual_sec = session.elapsed_seconds
                 + session
@@ -614,20 +663,13 @@ async fn sync_remote_session(
 
             hide_all_overlays(&app);
             let snapshot = session.clone();
+            drop(session);
+            lock_or_recover(&state.rules).reset_session_state();
             let _ = app.emit("session-changed", &snapshot);
         }
     }
 
     Ok(remote_state)
-}
-
-#[tauri::command]
-fn toggle_task_hud(app: AppHandle) -> Result<(), String> {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
-    }
-    let _ = app.emit("toggle-task-hud", ());
-    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -648,11 +690,16 @@ pub fn run() {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            let instance_guard = InstanceGuard::acquire("Local\\TaskBuddyDesktopSingleInstance")
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
+            app.manage(instance_guard);
+
             let app_data = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let _ = std::fs::create_dir_all(&app_data);
             let db_path = app_data.join("task_buddy_desktop.db");
 
             let db_instance = db::Database::new(&db_path).expect("Failed to initialize SQLite database");
+            let _ = db_instance.abort_orphaned_running_sessions(&Utc::now().to_rfc3339());
             let sync_client = sync::BackendSyncClient::default();
             let matcher = ai::ContentMatcher::new();
             let rules_engine = Arc::new(Mutex::new(monitor::RulesEngine::new()));
@@ -738,7 +785,7 @@ pub fn run() {
 
                 // Initial rules load
                 if let Ok(initial_rules) = monitor_db.get_rules() {
-                    monitor_rules.lock().unwrap().update_rules(&initial_rules);
+                    lock_or_recover(&monitor_rules).update_rules(&initial_rules);
                 }
 
                 loop {
@@ -747,22 +794,20 @@ pub fn run() {
                     // Refresh custom rules from SQLite every 5 seconds
                     if last_rules_update.elapsed() > Duration::from_secs(5) {
                         if let Ok(updated_rules) = monitor_db.get_rules() {
-                            monitor_rules.lock().unwrap().update_rules(&updated_rules);
+                            lock_or_recover(&monitor_rules).update_rules(&updated_rules);
                         }
                         last_rules_update = std::time::Instant::now();
                     }
 
                     let (is_focus_active, active_task_title, shield_until) = {
-                        let lock = monitor_session.lock().unwrap();
+                        let lock = lock_or_recover(&monitor_session);
                         (lock.is_focus_active, lock.task_title.clone(), lock.tactical_shield_until)
                     };
 
                     if let Some(until) = shield_until {
                         let now_ms = Utc::now().timestamp_millis();
                         if now_ms < until {
-                            monitor_rules
-                                .lock()
-                                .unwrap()
+                            lock_or_recover(&monitor_rules)
                                 .grant_tactical_shield(Duration::from_millis((until - now_ms) as u64));
                         }
                     }
@@ -777,16 +822,14 @@ pub fn run() {
                         true
                     };
 
-                    let eval = monitor_rules
-                        .lock()
-                        .unwrap()
+                    let eval = lock_or_recover(&monitor_rules)
                         .evaluate(is_focus_active, &window, &media, is_media_aligned);
                     if let monitor::EvaluationResult::TriggerBarrier { reason } = eval {
                         let mut trigger_overlay = false;
                         let mut snapshot_opt = None;
                         let mut sess_id_opt = None;
                         {
-                            let mut session = monitor_session.lock().unwrap();
+                            let mut session = lock_or_recover(&monitor_session);
                             if session.is_focus_active && !session.is_overlay_visible {
                                 session.is_overlay_visible = true;
                                 trigger_overlay = true;
@@ -799,7 +842,7 @@ pub fn run() {
                             show_all_overlays(&monitor_handle);
                             if let Some(sess_id) = sess_id_opt {
                                 let div = db::DiversionEventRecord {
-                                    id: format!("div_{}", Utc::now().timestamp_millis()),
+                                    id: next_record_id("div"),
                                     session_id: sess_id,
                                     timestamp: Utc::now().to_rfc3339(),
                                     trigger_type: reason.to_string(),
@@ -935,19 +978,36 @@ pub fn run() {
             get_local_rules,
             add_local_rule,
             delete_local_rule,
-            get_recent_sessions,
             set_groq_api_key,
-            check_content_alignment,
             start_focus_session,
             end_focus_session,
             trigger_barrier,
-            dismiss_barrier,
             record_barrier_bypass,
             dismiss_overlay_window,
             activate_tactical_shield,
             sync_remote_session,
-            toggle_task_hud,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InstanceGuard;
+
+    #[test]
+    fn test_instance_guard_prevents_second_acquire_until_dropped() {
+        let name = format!(
+            "Local\\TaskBuddyTestMutex_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let guard1 = InstanceGuard::acquire(&name).expect("first acquire should succeed");
+        assert!(
+            InstanceGuard::acquire(&name).is_err(),
+            "second acquire while first is held should fail"
+        );
+        drop(guard1);
+        let _guard2 = InstanceGuard::acquire(&name).expect("acquire after drop should succeed");
+    }
 }
