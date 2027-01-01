@@ -71,7 +71,8 @@ jobs:
         run: npm ci
 
       - name: Build Tauri Desktop Installer
-        run: npm run tauri -- build --ci
+        # --no-sign: pull requests have no updater signing key
+        run: npm run tauri -- build --ci --no-sign
 
       - name: Upload Windows Bundle Artifacts
         uses: actions/upload-artifact@v4

@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "build:tokens": "node tools/tokens/build-tokens.js",
     "test:tokens": "node tools/tokens/test-tokens.js",
-    "test": "npm run test:tokens"
+    "test:updater": "node tools/updater/test-updater-config.js",
+    "test": "npm run test:tokens && npm run test:updater"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
