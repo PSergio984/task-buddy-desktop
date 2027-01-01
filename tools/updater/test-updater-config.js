@@ -8,8 +8,8 @@ assert.deepStrictEqual(endpoints, [
   "https://github.com/PSergio984/task-buddy-desktop/releases/latest/download/latest.json",
 ])
 assert.strictEqual(
-  keyId(pubkey),
-  "ff51192095227b39",
+  pubkey,
+  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM5N0IyMjk1MjAxOTUxRkYKUldUL1VSa2dsU0o3T2YrUzJZS0NNQU93UUxMU1lhb2d6RC82Tnp1MXFjajNPWW9DMXpPRGNUb0UK",
   "installed apps only accept updates signed with this key"
 )
 assert.throws(() => keyId("bm90IGEga2V5"), /Not a Tauri updater key/)
