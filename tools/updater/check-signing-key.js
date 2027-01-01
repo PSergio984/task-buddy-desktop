@@ -1,6 +1,6 @@
 import fs from "node:fs"
 
-// Tauri keys and signatures are base64-wrapped minisign text; bytes 2-10 of line 2 are the key id.
+// For public keys and .sig files only: base64-wrapped minisign text, key id in bytes 2-10 of line 2.
 export function keyId(encoded) {
   const line = Buffer.from(encoded, "base64").toString("utf8").split("\n")[1] ?? ""
   const bytes = Buffer.from(line, "base64")
@@ -12,6 +12,7 @@ export const config = JSON.parse(
   fs.readFileSync(new URL("../../src-tauri/tauri.conf.json", import.meta.url), "utf8")
 )
 
+// argv[2] is a .sig file made with the private key, never the private key itself.
 if (process.argv[2]) {
   if (keyId(fs.readFileSync(process.argv[2], "utf8")) !== keyId(config.plugins.updater.pubkey)) {
     console.error(
